@@ -273,22 +273,25 @@ Al final imprime la direccion del sitio, por ejemplo `http://minecraft-frontend-
 
 Codigo: [`lambdas/delete_server/lambda_function.py`](lambdas/delete_server/lambda_function.py)
 
-Recibe `userId` y `serverId` (ruta `DELETE /servers?userId=&serverId=`). Revisa en la tabla `servers` que el servidor sea de ese usuario, termina la instancia en EC2 (se pierden la maquina, el disco y el mundo) y borra el registro de la tabla para que ya no aparezca en la lista. Si la instancia ya no existia en EC2 solo se borra el registro. Si EC2 falla, el registro se queda para poder reintentar.
+Recibe el `serverId` (ruta `DELETE /servers?serverId=`) y toma el usuario del token (`Authorization: Bearer <token>`). Revisa en la tabla `servers` que el servidor sea de ese usuario, termina la instancia en EC2 (se pierden la maquina, el disco y el mundo) y borra el registro de la tabla para que ya no aparezca en la lista. Si la instancia ya no existia en EC2 solo se borra el registro. Si EC2 falla, el registro se queda para poder reintentar.
 
 | Respuesta | Cuando                                                                    |
 | --------- | ------------------------------------------------------------------------- |
 | 200       | Servidor borrado                                                          |
-| 400       | Falta el `userId` o el `serverId` no tiene formato de instancia (`i-...`) |
+| 400       | El `serverId` no tiene formato de instancia (`i-...`)                     |
+| 401       | Sin token, token invalido o vencido                                       |
 | 404       | El servidor no existe o es de otro usuario                                |
 | 500       | Error interno                                                             |
 
 En el frontend se borra desde el detalle del servidor, con una ventana de confirmacion.
 
 ```bash
-curl -i -X DELETE "$API_URL/servers?userId=1&serverId=i-0123456789abcdef0"
+curl -i -X DELETE "$API_URL/servers?serverId=i-0123456789abcdef0" -H "Authorization: Bearer <token>"
 ```
 
 ### Comandos en el servidor
+
+Por ahora esta opcion esta desactivada en la pagina (comentada en el formulario de crear servidor), asi que los servidores se crean sin comandos. La lambda si la soporta: si se manda `opUsername` se activa.
 
 Al crear un servidor el usuario puede activar comandos y escribir su nombre de Minecraft Java. El frontend lo manda como `opUsername` a `create_server`, que lo valida (3 a 16 letras, numeros o `_`) y agrega al script de arranque de la EC2 la creacion de `ops.json` con esa cuenta como operador (nivel 4), usando la API de Mojang para obtener su UUID. Asi puede usar `/gamemode`, `/tp`, `/time` y dar permisos a otros con `/op`. Si la cuenta no existe, el servidor se instala igual pero sin operador.
 
