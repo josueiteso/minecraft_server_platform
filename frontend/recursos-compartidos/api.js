@@ -40,10 +40,10 @@ export function iniciarSesion(email, password) {
   return pedir("POST", "/login", { email, password });
 }
 
-// GET /servers?userId= -> list_servers
-export function listarServidores(userId) {
+// GET /servers -> list_servers
+export function listarServidores() {
   if (MODO_EJEMPLO) return ejemploServidores();
-  return pedir("GET", `/servers?userId=${encodeURIComponent(userId)}`);
+  return pedir("GET", "/servers");
 }
 
 // POST /servers -> create_server
@@ -62,7 +62,7 @@ export function controlarServidor(serverId, action) {
   return pedir("POST", "/servers/control", { serverId, action });
 }
 
-// DELETE /servers?userId=&serverId= -> delete_server (termina la instancia y la quita de la lista)
+// DELETE /servers?serverId= -> delete_server (termina la instancia y la quita de la lista)
 export function borrarServidor(serverId) {
   if (MODO_EJEMPLO) return ejemploBorrar(serverId);
   return pedir("DELETE", `/servers?serverId=${encodeURIComponent(serverId)}`);

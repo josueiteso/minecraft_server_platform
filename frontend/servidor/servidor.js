@@ -107,7 +107,7 @@ function iniciarDetalle() {
   const cargar = async () => {
     clearTimeout(temporizador);
     try {
-      const { status, datos } = await listarServidores(sesion.userId);
+      const { status, datos } = await listarServidores();
       if (status !== 200) throw new Error();
       servidor = (datos.servers || []).find((s) => s.serverId === serverId);
       if (!servidor) {

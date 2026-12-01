@@ -38,7 +38,7 @@ function iniciarServidores() {
 
   const cargar = async () => {
     try {
-      const { status, datos } = await listarServidores(sesion.userId);
+      const { status, datos } = await listarServidores();
       if (status !== 200) return mostrarError();
       const servidores = datos.servers || [];
       if (servidores.length === 0) return mostrar(vacio);

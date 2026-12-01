@@ -2,7 +2,7 @@ from datetime import datetime
 from unittest.mock import MagicMock
 
 import pytest
-from conftest import cargar_lambda, leer_respuesta
+from conftest import SECRETO_PRUEBA, cargar_lambda, firmar_token, leer_respuesta
 from psycopg2 import errors
 
 listar = cargar_lambda("list_servers")
@@ -11,8 +11,12 @@ CREADO = datetime(2026, 11, 10, 18, 30)
 
 
 def evento_get(user_id):
-    # GET /servers?userId=... como lo manda API Gateway
-    return {"queryStringParameters": {"userId": user_id}}
+    return {"headers": {"authorization": f"Bearer {firmar_token(user_id)}"}}
+
+
+@pytest.fixture(autouse=True)
+def secreto(monkeypatch):
+    monkeypatch.setattr(listar, "get_jwt_secret", lambda: SECRETO_PRUEBA)
 
 
 @pytest.fixture
@@ -40,10 +44,22 @@ def instancia(instance_id, estado, ip=None):
     return datos
 
 
-def test_sin_user_id_regresa_400():
+def test_sin_token_regresa_401():
     status, body = leer_respuesta(listar.lambda_handler({}, None))
-    assert status == 400
-    assert body["error"] == "El campo userId es requerido"
+    assert status == 401
+    assert body["error"] == "Sesion invalida o expirada"
+
+
+def test_userId_en_la_url_no_sirve_sin_token():
+    evento = {"queryStringParameters": {"userId": "1"}}
+    status, _ = leer_respuesta(listar.lambda_handler(evento, None))
+    assert status == 401
+
+
+def test_token_vencido_regresa_401():
+    evento = {"headers": {"authorization": f"Bearer {firmar_token('1', vence_en=-10)}"}}
+    status, _ = leer_respuesta(listar.lambda_handler(evento, None))
+    assert status == 401
 
 
 def test_usuario_sin_servidores_regresa_lista_vacia(conectar, ec2):
