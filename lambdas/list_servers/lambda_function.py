@@ -1,5 +1,9 @@
+import base64
+import hashlib
+import hmac
 import json
 import os
+import time
 from http import HTTPStatus
 
 import boto3
@@ -13,6 +17,76 @@ secrets_client = boto3.client("secretsmanager", region_name=REGION)
 
 DB_INSTANCE_ID = os.environ.get("DB_INSTANCE_ID", "minecraft-db-instance")
 MINECRAFT_PORT = 25565
+# secreto con el que login_user firma los tokens
+JWT_SECRET_ID = os.environ.get("JWT_SECRET_ID", "minecraft-jwt-secret")
+
+
+class AuthError(Exception):
+    """Token ausente, mal formado, con firma incorrecta o vencido."""
+
+
+_jwt_secret = None
+
+
+# se lee una vez por contenedor de lambda, no en cada peticion
+def get_jwt_secret():
+    global _jwt_secret
+    if _jwt_secret is None:
+        _jwt_secret = secrets_client.get_secret_value(SecretId=JWT_SECRET_ID)[
+            "SecretString"
+        ]
+    return _jwt_secret
+
+
+def b64url_decode(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+# saca el token del header "Authorization: Bearer <token>"
+def get_bearer_token(event):
+    headers = event.get("headers") or {}
+    for name, value in headers.items():
+        if name.lower() == "authorization":
+            scheme, _, token = str(value).strip().partition(" ")
+            if scheme.lower() == "bearer" and token.strip():
+                return token.strip()
+    raise AuthError("Falta el token de autenticacion")
+
+
+# valida el token que emitio login_user y regresa el id del usuario (claim "sub")
+def get_authenticated_user_id(event):
+    parts = get_bearer_token(event).split(".")
+    if len(parts) != 3:
+        raise AuthError("Token mal formado")
+    header_b64, claims_b64, signature_b64 = parts
+
+    try:
+        header = json.loads(b64url_decode(header_b64))
+        # solo se acepta HS256, nunca "none" ni otro algoritmo
+        if not isinstance(header, dict) or header.get("alg") != "HS256":
+            raise AuthError("Algoritmo no soportado")
+
+        expected = hmac.new(
+            get_jwt_secret().encode(),
+            f"{header_b64}.{claims_b64}".encode(),
+            hashlib.sha256,
+        ).digest()
+        if not hmac.compare_digest(expected, b64url_decode(signature_b64)):
+            raise AuthError("Firma invalida")
+
+        claims = json.loads(b64url_decode(claims_b64))
+    except ValueError as err:  # base64 o JSON invalido
+        raise AuthError("Token mal formado") from err
+
+    if not isinstance(claims, dict):
+        raise AuthError("Token mal formado")
+    exp = claims.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)) or exp <= time.time():
+        raise AuthError("Token vencido")
+    user_id = claims.get("sub")
+    if not isinstance(user_id, str) or not user_id:
+        raise AuthError("Token sin usuario")
+    return user_id
 
 
 def response(status, body):
@@ -21,15 +95,6 @@ def response(status, body):
         "headers": {"Content-Type": "application/json"},
         "body": json.dumps(body),
     }
-
-
-# acepta el evento de aws lambda invoke o API Gateway (query string o body)
-def get_payload(event):
-    if isinstance(event.get("queryStringParameters"), dict):
-        return event["queryStringParameters"]
-    if isinstance(event.get("body"), str):
-        return json.loads(event["body"] or "{}")
-    return event
 
 
 # carga las credenciales de RDS desde secrets manager (mismo patron que create_server)
@@ -103,14 +168,11 @@ def get_live_info(instance_ids):
 def lambda_handler(event, context):
     try:
         try:
-            payload = get_payload(event)
-        except json.JSONDecodeError:
-            return response(HTTPStatus.BAD_REQUEST, {"error": "JSON invalido"})
-
-        user_id = str(payload.get("userId", "")).strip()
-        if not user_id or len(user_id) > 100:
+            user_id = get_authenticated_user_id(event)
+        except AuthError as err:
+            print(f"Peticion no autenticada: {err}")
             return response(
-                HTTPStatus.BAD_REQUEST, {"error": "El campo userId es requerido"}
+                HTTPStatus.UNAUTHORIZED, {"error": "Sesion invalida o expirada"}
             )
 
         rows = get_user_servers(user_id)

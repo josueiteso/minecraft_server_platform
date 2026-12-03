@@ -156,37 +156,25 @@ Con una password incorrecta la respuesta es `401`.
 
 Codigo: [`lambdas/list_servers/lambda_function.py`](lambdas/list_servers/lambda_function.py)
 
-Recibe `userId` y regresa los servidores de ese usuario, que lee de la tabla `servers` que crea la Lambda `create_server` (flujo 2). Solo lee esa tabla, no la modifica.
+Regresa los servidores del usuario del token (`Authorization: Bearer <token>`), que lee de la tabla `servers` que crea la Lambda `create_server` (flujo 2). Solo lee esa tabla, no la modifica.
 
 El estado y la IP publica se consultan en EC2 en cada llamada (`describe_instances`) y no se toman de la base de datos: en el Learner Lab las instancias se detienen al terminar la sesion y al encenderlas reciben una IP publica nueva, asi que la IP guardada dejaria de servir. Si una instancia ya no existe en EC2 se reporta como `terminated`.
 
 | Respuesta | Cuando                                                               |
 | --------- | -------------------------------------------------------------------- |
 | 200       | Regresa la lista `servers` (vacia si el usuario no tiene servidores) |
-| 400       | Falta el `userId`                                                    |
+| 401       | Sin token, token invalido o vencido                                  |
 | 500       | Error interno                                                        |
 
 Cada servidor de la lista tiene `serverId`, `serverName`, `status` (estado actual en EC2), `dbStatus` (estado guardado en RDS), `publicIp`, `address` (IP y puerto 25565 para pegar en Minecraft), `instanceType` y `createdAt`.
 
-Se despliega con `./scripts/deploy.sh`. Probar con el `userId` que regreso el registro:
+Se despliega con `./scripts/deploy.sh`. Probar con el `token` que regreso el login:
 
 ```bash
-aws lambda invoke --function-name list_servers \
-  --payload '{ "userId": "1" }' \
-  --cli-binary-format raw-in-base64-out /dev/stdout
+curl -i "$API_URL/servers" -H "Authorization: Bearer <token>"
 ```
 
-Si el usuario aun no tiene servidores, la respuesta es:
-
-```json
-{
-  "statusCode": 200,
-  "headers": { "Content-Type": "application/json" },
-  "body": "{\"userId\": \"1\", \"servers\": []}"
-}
-```
-
-Al crear un servidor con `create_server` usando el mismo `userId`, aparece en esta lista con su estado y su IP.
+Si el usuario aun no tiene servidores, la respuesta es `{"userId": "1", "servers": []}`. Al crear un servidor con el mismo token, aparece en esta lista con su estado y su IP.
 
 ## 5. Frontend
 
@@ -212,8 +200,9 @@ El API Gateway (`minecraft-servers-api`, HTTP API con CORS) lo crea `create_serv
 | `POST /servers`                     | `create_server`             |
 | `POST /register`                    | `register_user`             |
 | `POST /login`                       | `login_user`                |
-| `GET /servers?userId=`              | `list_servers`              |
-| `DELETE /servers?userId=&serverId=` | `delete_server` (seccion 9) |
+| `GET /servers`                      | `list_servers`              |
+| `DELETE /servers?serverId=`         | `delete_server` (seccion 9) |
+| `POST /servers/control`             | `server_control` (seccion 11) |
 
 `deploy.sh` tambien deja todas las Lambdas con 25 segundos de timeout (un poco menos que el maximo de 30 s de API Gateway, para que la Lambda alcance a responder o falle con un error legible en lugar de un 503), asi que ya no hace falta subirlo a mano como en las secciones anteriores. Al terminar imprime la URL de la API:
 
@@ -230,7 +219,7 @@ curl -i -X POST "$API_URL/register" -H "Content-Type: application/json"   -d '{"
 
 curl -i -X POST "$API_URL/login" -H "Content-Type: application/json"   -d '{"email": "steve@correo.com", "password": "minecraft123"}'
 
-curl -i "$API_URL/servers?userId=1"
+curl -i "$API_URL/servers" -H "Authorization: Bearer <token>"
 ```
 
 Para probar el frontend en local contra la API real, se pone esa URL en [`frontend/recursos-compartidos/config.js`](frontend/recursos-compartidos/config.js) (sin hacer commit de ese cambio). Al publicarlo en S3 no hace falta: `deploy_frontend.sh` la pone solo (seccion 8).
@@ -245,7 +234,7 @@ Pruebas con pytest de `register_user`, `login_user` y `list_servers`. No se cone
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `test_register_user.py`          | Datos invalidos y JSON invalido (400), registro correcto (201), que la password se guarde con hash y el email en minusculas, usuario repetido (409) y error de base de datos (500)                     |
 | `test_login_user.py`             | Faltan datos (400), login correcto (200), password incorrecta y email inexistente con el mismo mensaje (401), base de datos sin tabla `users` y hashes con formato desconocido                         |
-| `test_list_servers.py`           | Sin `userId` (400), usuario sin servidores, estado e IP desde EC2, instancia que ya no existe (`terminated`), que solo consulte los servidores del usuario y error de EC2 (500)                        |
+| `test_list_servers.py`           | Sin token o token vencido (401), usuario sin servidores, estado e IP desde EC2, instancia que ya no existe (`terminated`), que solo consulte los servidores del usuario y error de EC2 (500)                        |
 | `test_delete_server.py`          | Datos invalidos (400), borrado correcto (termina la instancia y quita el registro), servidor de otro usuario (404), instancia que ya no existe en EC2 y que no se borre el registro si falla EC2 (500) |
 | `test_create_server_planes.py`   | Instancia y memoria de Java de cada plan, plan por defecto (Hierro), plan que no existe (400) y limite de jugadores de cada plan                                                                       |
 | `test_create_server_comandos.py` | Servidor sin comandos, que con `opUsername` el script de la EC2 deje esa cuenta como operador antes de arrancar, y nombres de Minecraft invalidos (400)                                                |
@@ -284,22 +273,25 @@ Al final imprime la direccion del sitio, por ejemplo `http://minecraft-frontend-
 
 Codigo: [`lambdas/delete_server/lambda_function.py`](lambdas/delete_server/lambda_function.py)
 
-Recibe `userId` y `serverId` (ruta `DELETE /servers?userId=&serverId=`). Revisa en la tabla `servers` que el servidor sea de ese usuario, termina la instancia en EC2 (se pierden la maquina, el disco y el mundo) y borra el registro de la tabla para que ya no aparezca en la lista. Si la instancia ya no existia en EC2 solo se borra el registro. Si EC2 falla, el registro se queda para poder reintentar.
+Recibe el `serverId` (ruta `DELETE /servers?serverId=`) y toma el usuario del token (`Authorization: Bearer <token>`). Revisa en la tabla `servers` que el servidor sea de ese usuario, termina la instancia en EC2 (se pierden la maquina, el disco y el mundo) y borra el registro de la tabla para que ya no aparezca en la lista. Si la instancia ya no existia en EC2 solo se borra el registro. Si EC2 falla, el registro se queda para poder reintentar.
 
 | Respuesta | Cuando                                                                    |
 | --------- | ------------------------------------------------------------------------- |
 | 200       | Servidor borrado                                                          |
-| 400       | Falta el `userId` o el `serverId` no tiene formato de instancia (`i-...`) |
+| 400       | El `serverId` no tiene formato de instancia (`i-...`)                     |
+| 401       | Sin token, token invalido o vencido                                       |
 | 404       | El servidor no existe o es de otro usuario                                |
 | 500       | Error interno                                                             |
 
 En el frontend se borra desde el detalle del servidor, con una ventana de confirmacion.
 
 ```bash
-curl -i -X DELETE "$API_URL/servers?userId=1&serverId=i-0123456789abcdef0"
+curl -i -X DELETE "$API_URL/servers?serverId=i-0123456789abcdef0" -H "Authorization: Bearer <token>"
 ```
 
 ### Comandos en el servidor
+
+Por ahora esta opcion esta desactivada en la pagina (comentada en el formulario de crear servidor), asi que los servidores se crean sin comandos. La lambda si la soporta: si se manda `opUsername` se activa.
 
 Al crear un servidor el usuario puede activar comandos y escribir su nombre de Minecraft Java. El frontend lo manda como `opUsername` a `create_server`, que lo valida (3 a 16 letras, numeros o `_`) y agrega al script de arranque de la EC2 la creacion de `ops.json` con esa cuenta como operador (nivel 4), usando la API de Mojang para obtener su UUID. Asi puede usar `/gamemode`, `/tp`, `/time` y dar permisos a otros con `/op`. Si la cuenta no existe, el servidor se instala igual pero sin operador.
 
